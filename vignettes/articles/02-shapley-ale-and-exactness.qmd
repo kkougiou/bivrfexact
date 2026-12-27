@@ -61,7 +61,7 @@ To prevent floating-point cancellation across the negative corner updates in $D$
 <div class="esm-callout esm-callout-tip" data-callout-kind="tip">
 <div class="esm-callout-title">When to choose <code>engine = "auto"</code>, <code>engine = "direct"</code>, or native <code>stats::predict()</code></div>
 
-For small-sample ESM calibration tables (`n_train <= 500` total presence + pseudo-absence rows, e.g., `10–50` rare-species occurrences paired with `100–450` pseudo-absences), multi-scenario projections, and large sparse numerical grids, keep the default `engine = "auto"` (`imos_mem_mb = 64`). At `n_train >= 1,000`, `ranger` benefits from `engine = "direct"` or `"auto"` (`1.06x` to `3.04x` at 1T; up to `17.5x` at 8T), whereas for one-shot single-threaded `randomForest` calls native `stats::predict()` is faster than both single-threaded `tiled_imos_lut` and single-threaded `direct`, while multi-threaded OpenMP (`n_threads > 1`) pulls ahead (`1.20x` to `4.55x`; see the [full benchmark tables](../BENCHMARKS.html)).
+For small-sample ESM calibration tables (`n_train <= 500` total presence + pseudo-absence rows, e.g., `10–50` rare-species occurrences paired with `100–450` pseudo-absences), multi-scenario projections, and large sparse numerical grids, keep the default `engine = "auto"` (`imos_mem_mb = 64`). At `n_train >= 1,000`, `ranger` benefits from `engine = "direct"` or `"auto"` (`1.06x` to `3.04x` at 1T; up to `17.5x` at 8T), whereas for one-shot single-threaded `randomForest` calls native `stats::predict()` is faster than both single-threaded `tiled_imos_lut` and single-threaded `direct`, while multi-threaded OpenMP (`n_threads > 1`) pulls ahead (`1.20x` to `4.55x`).
 
 </div>
 

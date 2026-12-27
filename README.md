@@ -1,6 +1,8 @@
 # bivrfexact <img src="man/figures/logo.png" align="right" height="138" alt="bivrfexact hex logo" />
 
-**Website:** [kkougiou.github.io/bivrfexact](https://kkougiou.github.io/bivrfexact/) · [Get started](https://kkougiou.github.io/bivrfexact/articles/bivrfexact.html) · [Reference](https://kkougiou.github.io/bivrfexact/reference/index.html) · [Benchmarks](https://kkougiou.github.io/bivrfexact/BENCHMARKS.html) · [ESM-verse Hub](https://kkougiou.github.io/esmverse/)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25688043.svg)](https://doi.org/10.5281/zenodo.25688043)
+
+**Website:** [kkougiou.github.io/bivrfexact](https://kkougiou.github.io/bivrfexact/) · [Get started](https://kkougiou.github.io/bivrfexact/articles/bivrfexact.html) · [Reference](https://kkougiou.github.io/bivrfexact/reference/index.html) · [ESM-verse Hub](https://kkougiou.github.io/esmverse/)
 
 `bivrfexact` compiles fitted two-variable Random Forests into exact C++17 / OpenMP lookup structures for fast multi-scenario raster and table projection, without altering model fitting in upstream packages. It works directly with forests trained in `ranger`, `randomForest`, `flexsdm`, `biomod2`, and `ecospat`, and also computes exact bivariate Shapley values, 1D/2D Accumulated Local Effects (ALE), and response surfaces.
 
@@ -87,18 +89,18 @@ grid$prob <- predict_biv_rf(
 range(grid$prob)
 ```
 
-## Ecosystem & Benchmarks
+## Ecosystem & Interoperability
 
 `bivrfexact` complements and builds directly upon `ranger`, `randomForest`, `flexsdm`, `biomod2`, `ecospat`, and `terra`, and is not intended to replace them. Use `ranger` or `randomForest` directly for multivariate (`p > 2`) forests, survival/quantile models, or out-of-bag training diagnostics, and use `ecospat`, `biomod2`, or `flexsdm` directly whenever their native projection workflows meet your study's needs.
 
-Reproducible runtime, memory, and numerical agreement comparisons (including regimes where native `randomForest` prediction is faster) are documented in [BENCHMARKS.md](BENCHMARKS.md). Full software acknowledgements and methodological citations are listed in [REFERENCES.md](REFERENCES.md) and can be generated directly from fitted objects via `esmverse::esmverse_cite()`.
+Full software acknowledgements and methodological citations are listed in [REFERENCES.md](REFERENCES.md) and can be generated directly from fitted objects via `esmverse::esmverse_cite()`.
 
 ## Documentation
 
 - [Package website](https://kkougiou.github.io/bivrfexact/) · [Get started](https://kkougiou.github.io/bivrfexact/articles/bivrfexact.html)
 - [1. Interoperability with ranger, randomForest, flexsdm, biomod2, ecospat, and disdat](https://kkougiou.github.io/bivrfexact/articles/01-interop-sdm-ecosystems.html)
 - [2. Exact Shapley, ALE, response surfaces, and 2D IMOS theory](https://kkougiou.github.io/bivrfexact/articles/02-shapley-ale-and-exactness.html)
-- [Function Reference](https://kkougiou.github.io/bivrfexact/reference/index.html) · [Changelog](https://kkougiou.github.io/bivrfexact/news/index.html) · [Benchmarks](https://kkougiou.github.io/bivrfexact/BENCHMARKS.html) · [References](REFERENCES.md)
+- [Function Reference](https://kkougiou.github.io/bivrfexact/reference/index.html) · [Changelog](https://kkougiou.github.io/bivrfexact/news/index.html) · [References](REFERENCES.md)
 
 ## Data Attribution & Licence
 

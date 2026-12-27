@@ -2,6 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software in your research, please cite it as below."
 title: "bivrfexact: Sparse Exact Split-Cell Memoization for Bivariate Random Forests"
 version: 1.1.0
+doi: 10.5281/zenodo.25688043
 license: GPL-3.0-only
 repository-code: "https://github.com/kkougiou/bivrfexact"
 url: "https://kkougiou.github.io/bivrfexact"
@@ -17,5 +18,4 @@ keywords:
   - Shapley values
   - C++17
   - R package
-
 date-released: 2026-12-27
