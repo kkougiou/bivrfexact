@@ -1,0 +1,59 @@
+Package: bivrfexact
+Title: Sparse Exact Split-Cell Memoization for Bivariate Random Forests
+Version: 1.1.0
+Authors@R:
+    person("Konstantinos", "Kougioumoutzis",
+           email = "kkougiou@aua.gr",
+           role = c("aut", "cre"),
+           comment = c(ORCID = "0000-0002-6938-3025"))
+URL: https://github.com/kkougiou/bivrfexact,
+    https://kkougiou.github.io/bivrfexact
+BugReports: https://github.com/kkougiou/bivrfexact/issues
+Description: Exact, cache-friendly multi-scenario prediction and explanation
+    engine for bivariate Random Forests and Random Forest Ensembles of
+    Small Models (ESMs) fitted with 'randomForest' or 'ranger'. Preserves all
+    double-precision split thresholds and categorical bitmask semantics without
+    quantile thinning by deduplicating occupied 2D split cells using actual
+    observed predictor pairs as cell representatives, with lazy self-healing
+    external pointer caching, single-call C++17 fused multi-pair ensemble
+    prediction, compact and tiled 2D IMOS rectangle-prefix-sum lookup tables
+    (exact 128-bit integer/mantissa accumulation for guarded vote, regression,
+    and probability leaves, with portable double-double Shapley LUT accumulation
+    and automatic numerical-stability fallback), exact interventional Shapley attribution,
+    conditional Shapley estimation, background bootstrap uncertainty, weighted
+    accumulated local effects and 2D interactions, runtime CPUID AVX2/FMA
+    dispatch, bit-deterministic OpenMP
+    multithreading, streaming between-pair uncertainty, committee averaging,
+    weighted median aggregation, 1D/2D response surfaces, and compact bundle
+    archiving.
+License: GPL-3
+SystemRequirements: C++17
+Copyright: file inst/COPYRIGHTS
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Depends:
+    R (>= 4.4.0)
+LinkingTo: Rcpp
+Imports:
+    Rcpp (>= 1.0.0),
+    stats,
+    utils
+Suggests:
+    randomForest (>= 4.7-1),
+    ranger (>= 0.16.0),
+    terra (>= 1.7-23),
+    ggplot2,
+    patchwork,
+    ragg,
+    testthat (>= 3.0.0),
+    knitr,
+    rmarkdown,
+    disdat (>= 1.1.0)
+VignetteBuilder: knitr
+Config/testthat/edition: 3
+NeedsCompilation: yes
+Config/roxygen2/version: 8.1.1
+Config/Needs/website: kkougiou/esmversetemplate, esmverse, fastrelief, ggplot2,
+    patchwork, ragg, svglite, quarto, knitr, ranger, randomForest, flexsdm,
+    biomod2, ecospat, disdat
+RoxygenNote: 7.3.3

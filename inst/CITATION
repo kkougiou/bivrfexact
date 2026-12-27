@@ -1,0 +1,16 @@
+bibentry(
+  bibtype = "Manual",
+  header  = "To cite bivrfexact in publications, please use:",
+  title   = "bivrfexact: Sparse Exact Split-Cell Memoization for Bivariate Random Forests",
+  author  = person("Konstantinos", "Kougioumoutzis", email = "kkougiou@aua.gr",
+                   comment = c(ORCID = "0000-0002-6938-3025")),
+  year    = "2026",
+  note    = paste("R package version", meta$Version),
+  url     = "https://github.com/kkougiou/bivrfexact",
+  footer  = paste(
+    "Please cite the upstream software and methods used in your analysis.",
+    "These include ranger (Wright & Ziegler, 2017) or randomForest (Liaw & Wiener, 2002),",
+    "ecospat (Di Cola et al., 2017; Broennimann et al., 2026), biomod2 (Thuiller et al., 2009; Gu\u00e9guen et al., 2026), flexsdm (Velazco et al., 2022),",
+    "the ESM method (Breiner et al., 2015, 2018), and ALE (Apley & Zhu, 2020)."
+  )
+)

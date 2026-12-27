@@ -1,0 +1,68 @@
+url: https://kkougiou.github.io/bivrfexact/
+
+code:
+  width: 72
+
+template:
+  package: esmversetemplate
+  bootstrap: 5
+  light-switch: true
+  math-rendering: katex
+  opengraph:
+    image:
+      src: man/figures/logo.png
+      alt: bivrfexact
+
+navbar:
+  components:
+    articles:
+      text: Articles
+      menu:
+        - text: "1. Interoperability with ranger, randomForest, flexsdm, biomod2, ecospat, and disdat"
+          href: articles/01-interop-sdm-ecosystems.html
+        - text: "2. Exact Shapley, ALE, response surfaces, and 2D IMOS theory"
+          href: articles/02-shapley-ale-and-exactness.html
+
+articles:
+  - title: Get started
+    navbar: ~
+    contents:
+      - bivrfexact
+  - title: Crete Virtual Flora & interop workflows
+    desc: Precomputed tutorials on the synthetic Crete Virtual Flora (EPSG:2100) and real disdat bird survey verification.
+    contents:
+      - articles/01-interop-sdm-ecosystems
+      - articles/02-shapley-ale-and-exactness
+
+reference:
+  - title: Model Compilation & ESM Bundling
+    desc: Compile fitted bivariate Random Forests, train exact bivariate probability forests, and archive portable bundles.
+    contents:
+      - compile_biv_rf
+      - bivrf_fit_exact
+      - bivrfexact_predict_batch
+      - as_biv_esm_bundle
+      - as_biv_esm_bundle_biomod
+      - save_biv_bundle
+      - read_biv_bundle
+  - title: Exact Multi-Scenario Prediction
+    desc: Exact 2D IMOS lookup, Fenwick sweep, sparse split-cell memoization, and chunked raster prediction.
+    contents:
+      - predict_biv_rf
+      - predict_biv_esm
+      - predict_biv_esm_raster
+  - title: Explainability & Response Surfaces
+    desc: Closed-form interventional and conditional Shapley attribution, weighted ALE, and 1D/2D response surfaces.
+    contents:
+      - bivrf_shapley
+      - bivrf_ale
+      - bivrf_response_curve
+
+home:
+  links:
+    - text: R-universe
+      href: https://kkougiou.r-universe.dev
+    - text: GitHub releases and Zenodo archive links
+      href: https://github.com/kkougiou/bivrfexact/releases
+    - text: Full benchmark tables
+      href: BENCHMARKS.html

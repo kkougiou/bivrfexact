@@ -1,0 +1,18 @@
+{
+  "upload_type": "software",
+  "title": "bivrfexact: Sparse Exact Split-Cell Memoization for Bivariate Random Forests",
+  "version": "1.1.0",
+  "description": "Exact, cache-friendly multi-scenario prediction and explanation engine for bivariate Random Forests and Random Forest Ensembles of Small Models (ESMs) fitted with 'randomForest' or 'ranger'. Preserves all double-precision split thresholds and categorical bitmask semantics without quantile thinning by deduplicating occupied 2D split cells using actual observed predictor pairs as cell representatives, with lazy self-healing external pointer caching, single-call C++17 fused multi-pair ensemble prediction, compact and tiled 2D IMOS rectangle-prefix-sum lookup tables (exact 128-bit integer/mantissa accumulation for guarded vote, regression, and probability leaves, with portable double-double Shapley LUT accumulation and automatic numerical-stability fallback), exact interventional Shapley attribution, conditional Shapley estimation, background bootstrap uncertainty, weighted accumulated local effects and 2D interactions, runtime CPUID AVX2/FMA dispatch, bit-deterministic OpenMP multithreading, streaming between-pair uncertainty, committee averaging, weighted median aggregation, 1D/2D response surfaces, and compact bundle archiving.",
+  "creators": [
+    {
+      "name": "Kougioumoutzis, Konstantinos",
+      "orcid": "0000-0002-6938-3025"
+    }
+  ],
+  "license": "GPL-3.0-only",
+  "keywords": [
+    "random forests",
+    "ensembles of small models",
+    "exact prediction"
+  ]
+}

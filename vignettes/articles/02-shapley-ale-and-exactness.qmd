@@ -1,0 +1,709 @@
+---
+title: "2. Exact Shapley, ALE, response surfaces, and 2D IMOS theory"
+format: html
+---
+
+<!-- Precomputed from _src/02-shapley-ale-and-exactness.qmd.orig via render_articles.R; do not edit by hand. -->
+
+<div class="esm-callout esm-callout-note" data-callout-kind="note">
+<div class="esm-callout-title">Virtual Crete Flora teaching dataset</div>
+
+All species records (`Creta_orophila`) and climate grids in this guide belong to the **virtual (simulated)** Crete Virtual Flora (not real Cretan endemic plants) draped over 250 m Crete topography (`EPSG:2100`, Greek Grid).
+
+**Crete elevation data**
+
+produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved.
+
+The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90.
+
+GPL-3 covers the package code. The Copernicus licence governs the elevation data and their derivatives. If you grant others the right to distribute the original or modified data or communicate them to the public, you must bind them to Article 6(a)–(d), including the applicable source and liability notices and the prohibition on implying official endorsement.
+
+</div>
+
+Fast suitability maps are only half of an ecological modelling workflow. Reviewers and conservation planners also ask **how** compiled lookups stay numerically exact, **why** predicted suitability rises on one massif and drops on the coast, how predictors interact, where bivariate submodels disagree, and how to archive the final ensemble reproducibly.
+
+## 1. Exact 2D IMOS compilation, 128-bit arithmetic, and Fenwick sweeps
+
+Every tree in a two-variable Random Forest partitions the $(x_1, x_2)$ plane along exact double-precision split thresholds $s_{1,1} < \dots < s_{1,m_1}$ and $s_{2,1} < \dots < s_{2,m_2}$ (plus exact categorical bitmasks for factor predictors). Each terminal leaf contributes a constant value $v$ over an axis-aligned rectangle $[r_1, r_2) \times [c_1, c_2)$ in split-bin coordinates.
+
+Instead of traversing $T$ trees for every cell, `bivrfexact` accumulates all leaves once into a 2D difference array $D$ (the 2D IMOS trick):
+
+$$
+\begin{aligned}
+D[r_1, c_1] &\mathrel{+}= v, & D[r_2, c_1] &\mathrel{-}= v, \\
+D[r_1, c_2] &\mathrel{-}= v, & D[r_2, c_2] &\mathrel{+}= v
+\end{aligned}
+$$
+
+and recovers the exact forest sum at any split cell $(r, c)$ via one 2D prefix sum:
+
+$$
+\begin{aligned}
+F(r, c) &= \sum_{u=0}^{r} \sum_{v=0}^{c} D(u, v), \\
+\hat{y}(x_1, x_2) &= \frac{1}{T} F\big(\text{bin}_1(x_1),\, \text{bin}_2(x_2)\big)
+\end{aligned}
+$$
+
+To prevent floating-point cancellation across the negative corner updates in $D$, `bivrfexact` accumulates leaf values in portable **128-bit signed integer arithmetic**, separating two numerical guarantees:
+
+- **Upstream floating-point parity:** matches upstream `ranger` and `randomForest` to double-precision rounding (`max |diff| <= 8.88e-16` across all verified benchmark tables; `0.00e+00` on verified single-pair `randomForest` rows).
+- **Internal engine and thread bit-identity:** single- and multi-threaded calls (`1T == 8T` / `1T == 2T`) and internal `fenwick_imos` vs `tiled_imos_lut` comparisons agree bit-for-bit (`max |diff| = 0.00e+00`).
+- **Probability leaves:** scaled by $2^{56}$ (bounding per-leaf quantisation error at $\le 2^{-57}$, exact at $p = 2^{-57}$).
+- **Regression leaves:** exact binary mantissas whenever non-zero leaf magnitudes span a guarded dynamic range of at most $2^{40}$, automatically falling back to subtraction-free direct traversal outside that range.
+- **Adaptive engine routing within per-table `imos_mem_mb = 64` MiB:**
+  1. `exact_imos_lut`: full 2D prefix table when $(m_1 + 1)(m_2 + 1)$ fits inside budget (small-sample ESM calibration tables, `n_train <= 500` total presence + pseudo-absence rows, e.g., `10–50` rare-species occurrences paired with `100–450` pseudo-absences; `5.36x` to `92.0x` equal-thread speedup).
+  2. `compressed_subgrid_imos`: coordinate-compressed table retaining only split bins visited by the query batch.
+  3. `fenwick_imos`: on large sparse numerical grids (`>= 32,768` queries), sweeps once along compressed $x_1$ bins using a 128-bit **Binary Indexed Tree (Fenwick tree)** over $x_2$ intervals. On matched C++17 / OpenMP (GCC 14.3.0) benchmarks (`bivrfexact 1.0.3` vs `1.0.2`, `250`–`500` trees, `60k`–`208k` queries, 1T), `fenwick_imos` runs `37.0x` to `69.2x` faster than `tiled_imos_lut` with `4.4x` to `11.9x` lower peak IMOS working buffers and bitwise internal agreement (`max |diff| = 0.00e+00`, `1T == 2T`).
+  4. `tiled_imos_lut` / `direct_t_outer`: 64x64 hot-tile lookup or direct blocked tree-major fallback.
+
+![128-bit integer leaf accumulation and automatic four-tier engine routing inside the 64 MiB per-table working-buffer budget (exact_imos_lut, compressed_subgrid_imos, fenwick_imos, and tiled/direct fallback).](../reference/figures/bivrfexact_engine_routing.svg){width=100% fig-alt="Schematic of 128-bit integer probability and regression leaf accumulators and the four-tier adaptive engine router inside per-table imos_mem_mb = 64 MiB, showing exact_imos_lut, compressed_subgrid_imos, fenwick_imos Binary Indexed Tree sweep, and tiled or direct fallback."}
+
+<div class="esm-callout esm-callout-tip" data-callout-kind="tip">
+<div class="esm-callout-title">When to choose <code>engine = "auto"</code>, <code>engine = "direct"</code>, or native <code>stats::predict()</code></div>
+
+For small-sample ESM calibration tables (`n_train <= 500` total presence + pseudo-absence rows, e.g., `10–50` rare-species occurrences paired with `100–450` pseudo-absences), multi-scenario projections, and large sparse numerical grids, keep the default `engine = "auto"` (`imos_mem_mb = 64`). At `n_train >= 1,000`, `ranger` benefits from `engine = "direct"` or `"auto"` (`1.06x` to `3.04x` at 1T; up to `17.5x` at 8T), whereas for one-shot single-threaded `randomForest` calls native `stats::predict()` is faster than both single-threaded `tiled_imos_lut` and single-threaded `direct`, while multi-threaded OpenMP (`n_threads > 1`) pulls ahead (`1.20x` to `4.55x`; see the [full benchmark tables](../BENCHMARKS.html)).
+
+</div>
+
+## 2. Build a six-pair Crete RF ESM bundle
+
+We load Crete's predictors and 250 m relief via `esmverse::crete_load_env(include_relief = TRUE)`, define `occs` visibly for virtual *Creta_orophila*, and fit all six bivariate pairs across `temp`, `prec`, `aridity`, and `soil_ph`, weighting each pair by the complement of out-of-bag Brier error (`1 - prediction.error`).
+
+
+```r
+library(bivrfexact)
+library(esmverse)
+library(fastrelief)
+library(ranger)
+library(terra)
+library(sf)
+
+env <- crete_load_env(include_relief = TRUE)
+cur <- env$current
+data("crete_occurrences", package = "esmverse")
+data("crete_boundary", package = "esmverse")
+
+vars4 <- c("temp", "prec", "aridity", "soil_ph")
+occs <- subset(crete_occurrences, species == "Creta_orophila")
+land_cells <- which(!is.na(terra::values(cur[[1L]])[, 1L]))
+land_df <- as.data.frame(
+  terra::values(cur)[land_cells, vars4, drop = FALSE]
+)
+
+set.seed(42)
+occ_cells <- terra::cellFromXY(
+  cur[[1L]], as.matrix(occs[, c("x", "y")])
+)
+bg_cells <- sample(setdiff(land_cells, occ_cells), 150L)
+pa_cells <- c(occ_cells, bg_cells)
+pa_df <- cbind(
+  data.frame(
+    pr_ab = c(rep(1L, length(occ_cells)), rep(0L, length(bg_cells)))
+  ),
+  as.data.frame(terra::values(cur)[pa_cells, vars4, drop = FALSE])
+)
+pa_df <- pa_df[stats::complete.cases(pa_df), ]
+pa_df$pr_ab_fac <- factor(pa_df$pr_ab, levels = c("0", "1"))
+```
+
+Now fit all six bivariate pairs across `temp`, `prec`, `aridity`, and `soil_ph`, and wrap them into one weighted `"biv_esm_bundle"`:
+
+
+```r
+pairs <- utils::combn(vars4, 2L, simplify = FALSE)
+pair_models <- lapply(seq_along(pairs), function(k) {
+  fml <- stats::as.formula(
+    paste("pr_ab_fac ~", paste(pairs[[k]], collapse = " + "))
+  )
+  ranger(
+    fml, data = pa_df, probability = TRUE,
+    num.trees = 150, num.threads = 1, seed = 200L + k
+  )
+})
+pair_weights <- vapply(
+  pair_models, function(m) max(0, 1 - m$prediction.error), numeric(1)
+)
+
+bundle <- as_biv_esm_bundle(
+  models = pair_models,
+  weights = pair_weights,
+  vars = vars4,
+  positive_class = "1"
+)
+```
+
+|Pair              | Weight| Normalised share (%)|
+|:-----------------|------:|--------------------:|
+|temp + prec       |  0.931|                 16.9|
+|temp + aridity    |  0.932|                 16.9|
+|temp + soil_ph    |  0.919|                 16.6|
+|prec + aridity    |  0.926|                 16.8|
+|prec + soil_ph    |  0.902|                 16.3|
+|aridity + soil_ph |  0.912|                 16.5| 
+
+## 3. Interventional and conditional Shapley attribution
+
+For any weighted-mean bivariate ensemble $\hat{y}(x) = \sum_k \tilde{w}_k f_k(x_{k1}, x_{k2})$, Shapley linearity gives **exact** interventional feature attributions and unordered-pair 2D interactions over a fixed empirical background directly from 1D and 2D marginal expectations over the cached 2D IMOS tables (Shapley, 1953; Lundberg & Lee, 2017; Janzing et al., 2020; with 2D pairwise interaction terms after Lundberg et al., 2020):
+
+$$
+\begin{aligned}
+\hat{y}(x) &= \phi_0 + \sum_{j=1}^{p} \phi_j(x), \\
+\Delta_{12,k}(x) &= f_k(x_1, x_2) - \mathbb{E}[f_k(x_1, X_2)] \\
+&\quad - \mathbb{E}[f_k(X_1, x_2)] + \mathbb{E}[f_k(X_1, X_2)]
+\end{aligned}
+$$
+
+![Additive Shapley decomposition from baseline phi_0 to predicted suitability y_hat(x) (1), four-term inclusion-exclusion geometry of pure two-way interactions Delta_12,k(x) over cached IMOS marginals (2), and exact fixed-background interventional integration contrasted against estimated local conditional KDE weighting (3).](../reference/figures/bivrfexact_shapley_diagram.svg){width=100% fig-alt="Three-panel conceptual diagram showing the additive Shapley waterfall from baseline phi_0 to predicted suitability y_hat(x), the four-term inclusion-exclusion diagram for pure two-way interaction Delta_12,k(x), and exact interventional versus estimated conditional KDE integration over correlated predictors."}
+
+Every cell begins at the island-wide baseline $\phi_0$; positive $\phi_j(x)$ pushes suitability above average, negative $\phi_j(x)$ pulls it below average, and the sum reproduces $\hat{y}(x)$ with zero Monte Carlo error over the supplied background. Passing `type = "conditional"` (`cond_method = "kde"`) instead computes **estimated** local conditional expectations by weighting observed Crete climate neighbours with a weighted Scott Gaussian kernel (enlarged to the `k_min`-th neighbour so correlated predictors stay closer to the empirical manifold, contrasting observational against interventional attribution; Chen et al., 2020; Aas et al., 2021). Here we evaluate conditional KDE on a regular 1-in-5 subsample (`1,797` of `8,983` Crete land cells) and inspect `ess`, `cond_bandwidth_ratio`, and `cond_log_density` to flag sparse extrapolation.
+
+
+```r
+cur4 <- cur[[vars4]]
+shap_inter <- bivrf_shapley(
+  object = bundle,
+  background = cur4,
+  newdata = cur4,
+  type = "interventional",
+  return_interactions = TRUE,
+  n_threads = 1L
+)
+
+bg_sub <- land_df[seq(1L, nrow(land_df), by = 5L), , drop = FALSE]
+shap_cond <- bivrf_shapley(
+  object = bundle,
+  background = bg_sub,
+  newdata = bg_sub,
+  type = "conditional",
+  cond_method = "kde",
+  n_threads = 1L
+)
+```
+
+|Slot / Call                      |Type & size                          |Description                                                            |
+|:--------------------------------|:------------------------------------|:----------------------------------------------------------------------|
+|`shap_inter$shapley`             |SpatRaster (4 bands)                 |One exact Shapley map per predictor across all 8,983 Crete land cells. |
+|`shap_inter$baseline`            |numeric scalar (0.0816)              |Island-wide mean predicted suitability before adding local pushes.     |
+|`shap_inter$interactions`        |SpatRaster (6 pair bands)            |Pure two-way interaction surfaces for each modelled predictor pair.    |
+|`shap_inter$metadata`            |list (max_efficiency_err = 2.22e-16) |Efficiency error confirming baseline + sum(Shapley) equals prediction. |
+|`shap_cond$cond_bandwidth_ratio` |numeric matrix (1797 x 4)            |Local nearest-neighbour distance to Scott bandwidth ratio under KDE.   | 
+
+Checking three contrasting Crete locations verifies exact single-cell additivity (`Baseline + four Shapley pushes = Predicted suitability`), followed by global interventional vs conditional KDE importance:
+
+|Crete cell    | Temp (deg C)| Baseline| shap_temp| shap_prec| shap_aridity| shap_soil_ph| Predicted|
+|:-------------|------------:|--------:|---------:|---------:|------------:|------------:|---------:|
+|High mountain |         10.6|    0.082|     0.298|     0.226|        0.280|        0.078|     0.964|
+|Mid-elevation |         16.3|    0.082|    -0.022|    -0.027|       -0.029|        0.003|     0.006|
+|Warm coastal  |         17.8|    0.082|    -0.024|    -0.019|       -0.027|       -0.012|     0.000| 
+
+|predictor | mean_abs_shap_interventional| mean_abs_shap_conditional| median_ess| median_bw_ratio|
+|:---------|----------------------------:|-------------------------:|----------:|---------------:|
+|aridity   |                        0.049|                     0.046|    508.176|           0.126|
+|temp      |                        0.043|                     0.047|    618.181|           0.100|
+|prec      |                        0.038|                     0.041|    369.783|           0.157|
+|soil_ph   |                        0.010|                     0.013|    430.801|           0.145| 
+
+Note the sign convention of Crete's predictors when reading the beeswarm and maps below: `aridity` is a UNEP $P/\text{PET}$ moisture index where **higher values mark moister uplands**, so high (`red`) `aridity` pushes suitability upward (up to `+0.31`) for alpine virtual *Creta_orophila*, while high `temp` pulls suitability strongly downward.
+
+<div class="esm-tabs">
+<ul class="nav nav-tabs" role="tablist">
+  <li class="nav-item" role="presentation"><button class="nav-link active" id="esmtab-02-shapley-ale-and-exactness-1-1-tab" data-bs-toggle="tab" data-bs-target="#esmtab-02-shapley-ale-and-exactness-1-1" type="button" role="tab" aria-controls="esmtab-02-shapley-ale-and-exactness-1-1" aria-selected="true">Beeswarm Shapley summary</button></li>
+  <li class="nav-item" role="presentation"><button class="nav-link" id="esmtab-02-shapley-ale-and-exactness-1-2-tab" data-bs-toggle="tab" data-bs-target="#esmtab-02-shapley-ale-and-exactness-1-2" type="button" role="tab" aria-controls="esmtab-02-shapley-ale-and-exactness-1-2" aria-selected="false">Spatial Shapley maps across Crete</button></li>
+</ul>
+<div class="tab-content">
+<div class="tab-pane fade show active" id="esmtab-02-shapley-ale-and-exactness-1-1" role="tabpanel" aria-labelledby="esmtab-02-shapley-ale-and-exactness-1-1-tab">
+
+
+
+<details class="code-fold">
+<summary>Show beeswarm Shapley code</summary>
+
+```r
+library(ggplot2)
+
+sub_idx <- seq(1L, nrow(land_df), length.out = 500L)
+shap_sub <- shap_m[sub_idx, , drop = FALSE]
+colnames(shap_sub) <- sub("^shap_", "", colnames(shap_sub))
+imp_ord <- sort(colMeans(abs(shap_sub)))
+eval_env <- land_df[sub_idx, names(imp_ord), drop = FALSE]
+
+bees <- data.frame(
+  predictor = factor(
+    rep(names(imp_ord), each = nrow(eval_env)),
+    levels = names(imp_ord)
+  ),
+  shapley = as.vector(shap_sub[, names(imp_ord)]),
+  scaled_val = as.vector(apply(eval_env, 2L, rank)) / nrow(eval_env)
+)
+
+ggplot(bees, aes(x = shapley, y = predictor, fill = scaled_val)) +
+  geom_vline(
+    xintercept = 0, colour = "#4A5E5A",
+    linetype = "dashed", linewidth = 0.55
+  ) +
+  geom_point(
+    position = position_jitter(width = 0, height = 0.24, seed = 309),
+    shape = 21, colour = "white", stroke = 0.25,
+    size = 2.2, alpha = 0.90
+  ) +
+  scale_fill_gradientn(
+    colours = c("#2166AC", "#DDD9CE", "#9E1B32"),
+    limits = c(0, 1),
+    breaks = c(0, 0.5, 1),
+    labels = c("Low", "Mid", "High"),
+    guide = guide_colorbar(
+      title.position = "top", title.hjust = 0.5,
+      barheight = grid::unit(4.0, "mm"),
+      frame.colour = "#334155", frame.linewidth = 0.45,
+      ticks.colour = "#334155",
+      theme = theme(
+        legend.key.width = grid::unit(1, "null"),
+        legend.margin = margin(0, 0, 0, 0)
+      )
+    )
+  ) +
+  labs(
+    x = "Exact Shapley contribution (relative to Crete baseline)",
+    y = NULL,
+    fill = "Local predictor value"
+  ) +
+  theme_minimal(base_size = 12.2, base_family = "Palatino Linotype") +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    axis.text.y = element_text(colour = "#12201E", face = "bold"),
+    axis.title.x = element_text(colour = "#12201E", face = "bold",
+                                margin = margin(t = 8)),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_text(hjust = 0.5, face = "bold"),
+    plot.margin = margin(8, 14, 8, 8)
+  )
+```
+
+</details>
+
+![Exact closed-form interventional Shapley beeswarm across 500 evenly spaced Crete cells for virtual Creta_orophila, ordered by mean absolute contribution and coloured by scaled predictor value (aridity is a UNEP P/PET moisture index: higher = moister uplands).](figures/02-shapley-ale-and-exactness/plot-shapley-beeswarm-1.svg){width=100% fig-alt="Horizontal Shapley beeswarm plot across 500 Crete cells for temperature, aridity (UNEP P/PET moisture index), precipitation, and soil pH, showing low temperature and high upland moisture pushing suitability strongly positive above the Crete baseline."}
+
+
+</div>
+<div class="tab-pane fade" id="esmtab-02-shapley-ale-and-exactness-1-2" role="tabpanel" aria-labelledby="esmtab-02-shapley-ale-and-exactness-1-2-tab">
+
+
+
+<details class="code-fold">
+<summary>Show spatial Crete Shapley map code</summary>
+
+```r
+library(patchwork)
+
+rel_crete <- biodiv_relief(
+  env$relief,
+  relief_style = "hypso_swiss",
+  sea_style = "coastal",
+  z_factor = 3.2,
+  shade_k = c(0.24, 0.92),
+  local_relief_radius_m = 3000,
+  n_threads = 1L
+)
+
+top2 <- rev(names(imp_ord))[1:2]
+r_sh1 <- shap_inter$shapley[[paste0("shap_", top2[1])]]
+r_sh2 <- shap_inter$shapley[[paste0("shap_", top2[2])]]
+lim1 <- ceiling(max(abs(terra::minmax(r_sh1)), na.rm = TRUE) * 20) / 20
+lim2 <- ceiling(max(abs(terra::minmax(r_sh2)), na.rm = TRUE) * 20) / 20
+div_pal <- c("#2166AC", "#5A9AC6", "#DDD9CE", "#E07A5F", "#9E1B32")
+
+p_s1 <- biodiv_map_continuous(
+  r_sh1,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = div_pal,
+  limits = c(-lim1, lim1),
+  breaks = round(seq(-lim1, lim1, length.out = 5L), 2),
+  overlay_alpha = 0.66,
+  legend_title = sprintf("Shapley contribution of %s", top2[1]),
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 1L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500,
+    label = sprintf("(a) %s Shapley contribution", top2[1]),
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_s2 <- biodiv_map_continuous(
+  r_sh2,
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = div_pal,
+  limits = c(-lim2, lim2),
+  breaks = round(seq(-lim2, lim2, length.out = 5L), 2),
+  overlay_alpha = 0.66,
+  legend_title = sprintf("Shapley contribution of %s", top2[2]),
+  scalebar = FALSE,
+  north_arrow = FALSE,
+  font_family = "Palatino Linotype",
+  n_threads = 1L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500,
+    label = sprintf("(b) %s Shapley contribution", top2[2]),
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_s1 / p_s2
+```
+
+</details>
+
+![Spatial distribution of exact interventional Shapley contributions across Crete over 250 m SwissTopo/Imhof relief for the top two drivers of virtual Creta_orophila (aridity is a UNEP P/PET moisture index: higher = moister uplands).](figures/02-shapley-ale-and-exactness/map-shapley-spatial-1.png){width=100% fig-alt="Two vertically stacked diverging Shapley contribution maps of Crete over shaded relief showing positive warm-crimson contributions for cool high-elevation temperature in panel (a) and moist upland UNEP aridity index in panel (b) across Lefka Ori, Mt. Psiloritis, and Mt. Dikti, contrasting with blue negative pushes across coastal lowlands."}
+
+
+</div>
+</div>
+</div>
+
+## 4. 1D/2D ALE and response surfaces with pair uncertainty
+
+Accumulated Local Effects (`bivrf_ale()`; Apley & Zhu, 2020) compute centred cumulative sums of local prediction differences strictly inside empirical quantile intervals, avoiding off-manifold extrapolation when climate predictors correlate. `bivrf_response_curve()` complements ALE with 1D partial dependence curves (`fixed_method = "pdp"`) plus weighted between-pair standard deviation (`return_sd = TRUE`) and 2D evaluation surfaces (Friedman, 2001; Elith et al., 2005).
+
+
+```r
+ale_1d <- bivrf_ale(
+  bundle, background = land_df,
+  order = 1L, n_bins = 16L, n_threads = 1L
+)
+ale_2d <- bivrf_ale(
+  bundle, background = land_df, vars = c("temp", "prec"),
+  order = 2L, n_bins = 10L, n_threads = 1L
+)
+
+resp_1d <- bivrf_response_curve(
+  bundle = bundle, env_data = land_df,
+  type = "1d", n_grid = 50L,
+  fixed_method = "pdp", pdp_sample_n = 150L,
+  return_sd = TRUE, n_threads = 1L
+)
+resp_2d <- bivrf_response_curve(
+  bundle = bundle, env_data = land_df,
+  vars = c("temp", "prec"), type = "2d",
+  n_grid = 35L, fixed_method = "median",
+  return_sd = TRUE, n_threads = 1L
+)
+```
+
+<div class="esm-tabs">
+<ul class="nav nav-tabs" role="tablist">
+  <li class="nav-item" role="presentation"><button class="nav-link active" id="esmtab-02-shapley-ale-and-exactness-2-1-tab" data-bs-toggle="tab" data-bs-target="#esmtab-02-shapley-ale-and-exactness-2-1" type="button" role="tab" aria-controls="esmtab-02-shapley-ale-and-exactness-2-1" aria-selected="true">1D Accumulated Local Effects (<code>bivrf_ale</code>)</button></li>
+  <li class="nav-item" role="presentation"><button class="nav-link" id="esmtab-02-shapley-ale-and-exactness-2-2-tab" data-bs-toggle="tab" data-bs-target="#esmtab-02-shapley-ale-and-exactness-2-2" type="button" role="tab" aria-controls="esmtab-02-shapley-ale-and-exactness-2-2" aria-selected="false">1D PDP curves with pair spread (<code>bivrf_response_curve</code>)</button></li>
+  <li class="nav-item" role="presentation"><button class="nav-link" id="esmtab-02-shapley-ale-and-exactness-2-3-tab" data-bs-toggle="tab" data-bs-target="#esmtab-02-shapley-ale-and-exactness-2-3" type="button" role="tab" aria-controls="esmtab-02-shapley-ale-and-exactness-2-3" aria-selected="false">2D <code>temp</code> x <code>prec</code> surface</button></li>
+</ul>
+<div class="tab-content">
+<div class="tab-pane fade show active" id="esmtab-02-shapley-ale-and-exactness-2-1" role="tabpanel" aria-labelledby="esmtab-02-shapley-ale-and-exactness-2-1-tab">
+
+
+
+<details class="code-fold">
+<summary>Show 1D ALE chart code</summary>
+
+```r
+var_labels <- c(
+  temp = "Mean annual temperature (deg C)",
+  prec = "Annual precipitation (mm)",
+  aridity = "UNEP aridity index (P/PET; higher = moister)",
+  soil_ph = "Soil pH"
+)
+ale_df <- do.call(rbind, lapply(names(ale_1d$effects), function(v) {
+  e <- ale_1d$effects[[v]]
+  data.frame(
+    variable = var_labels[v], x = e$x, ale = e$ale,
+    stringsAsFactors = FALSE
+  )
+}))
+ale_df$variable <- factor(
+  ale_df$variable, levels = unname(var_labels[vars4])
+)
+
+rug_idx <- seq(1L, nrow(land_df), length.out = 250L)
+rug_df <- do.call(rbind, lapply(vars4, function(v) {
+  data.frame(
+    variable = var_labels[v], x = land_df[[v]][rug_idx],
+    stringsAsFactors = FALSE
+  )
+}))
+rug_df$variable <- factor(
+  rug_df$variable, levels = unname(var_labels[vars4])
+)
+
+ggplot(ale_df, aes(x, ale)) +
+  geom_ribbon(
+    aes(ymin = 0, ymax = pmax(ale, 0)),
+    fill = "#1D5B53", alpha = 0.16
+  ) +
+  geom_ribbon(
+    aes(ymin = pmin(ale, 0), ymax = 0),
+    fill = "#B85D19", alpha = 0.16
+  ) +
+  geom_hline(
+    yintercept = 0, linetype = "dashed",
+    colour = "#5C6F6B", linewidth = 0.55
+  ) +
+  geom_line(colour = "#1D5B53", linewidth = 1.15) +
+  geom_point(
+    shape = 21, fill = "#1D5B53", colour = "#FFFFFF",
+    size = 2.45, stroke = 0.65
+  ) +
+  geom_rug(
+    data = rug_df, aes(x = x), inherit.aes = FALSE,
+    sides = "b", colour = "#4A5E5A", alpha = 0.22,
+    length = grid::unit(2.6, "mm")
+  ) +
+  facet_wrap(~variable, scales = "free_x", ncol = 2) +
+  labs(
+    x = "Predictor value",
+    y = "Centred 1D ALE (suitability shift)"
+  ) +
+  theme_minimal(base_family = "Palatino Linotype", base_size = 12.2) +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(colour = "#E6EEEC", linewidth = 0.4),
+    panel.spacing = grid::unit(14, "pt"),
+    strip.background = element_rect(fill = "#F6F5F0", colour = "#CBD8D4",
+                                    linewidth = 0.35),
+    strip.text = element_text(face = "bold", hjust = 0, colour = "#12201E",
+                              margin = margin(4, 6, 4, 6)),
+    axis.title = element_text(colour = "#12201E", face = "bold"),
+    axis.text = element_text(colour = "#243936"),
+    panel.border = element_rect(
+      fill = NA, colour = "#B8C7C2", linewidth = 0.4
+    )
+  )
+```
+
+</details>
+
+![Centred 1D Accumulated Local Effects across the four Crete predictors for virtual Creta_orophila, with shaded positive (teal) and negative (terracotta) suitability shifts relative to zero and bottom rug ticks showing observed Crete land-cell distributions.](figures/02-shapley-ale-and-exactness/plot-ale-1d-1.svg){width=100% fig-alt="Four-panel 1D Accumulated Local Effects chart with shaded teal positive and terracotta negative ribbons plus bottom predictor-density rugs for temperature, annual precipitation, UNEP P/PET aridity index, and soil pH, showing steep suitability decline with warmer temperature and rising suitability at higher precipitation and upland moisture."}
+
+
+</div>
+<div class="tab-pane fade" id="esmtab-02-shapley-ale-and-exactness-2-2" role="tabpanel" aria-labelledby="esmtab-02-shapley-ale-and-exactness-2-2-tab">
+
+
+
+<details class="code-fold">
+<summary>Show 1D PDP response code</summary>
+
+```r
+resp_1d$var_label <- factor(
+  var_labels[resp_1d$variable], levels = unname(var_labels[vars4])
+)
+
+ggplot(resp_1d, aes(x_num, pred)) +
+  geom_ribbon(
+    aes(ymin = pmax(0, pred - sd), ymax = pmin(1, pred + sd)),
+    fill = "#4A7D82", alpha = 0.25
+  ) +
+  geom_line(colour = "#1D5B53", linewidth = 1.1) +
+  facet_wrap(~var_label, scales = "free_x", ncol = 2) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    x = "Predictor value",
+    y = "Predicted suitability (+/- 1 pair SD)"
+  ) +
+  theme_minimal(base_family = "Palatino Linotype", base_size = 12.2) +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(colour = "#E6EEEC", linewidth = 0.4),
+    panel.spacing = grid::unit(14, "pt"),
+    strip.background = element_rect(fill = "#F6F5F0", colour = "#CBD8D4",
+                                    linewidth = 0.35),
+    strip.text = element_text(face = "bold", hjust = 0, colour = "#12201E",
+                              margin = margin(4, 6, 4, 6)),
+    axis.title = element_text(colour = "#12201E", face = "bold"),
+    axis.text = element_text(colour = "#243936"),
+    panel.border = element_rect(
+      fill = NA, colour = "#B8C7C2", linewidth = 0.4
+    )
+  )
+```
+
+</details>
+
+![1D partial dependence curves (line) and weighted between-pair standard deviation ribbons (+/- 1 SD) across the six-pair Crete RF ESM.](figures/02-shapley-ale-and-exactness/plot-resp-1d-1.svg){width=100% fig-alt="Four-panel 1D partial dependence curve plot with shaded +/- 1 weighted between-pair SD ribbons across temperature, precipitation, UNEP P/PET aridity index, and soil pH for the six-pair Crete RF ESM."}
+
+
+</div>
+<div class="tab-pane fade" id="esmtab-02-shapley-ale-and-exactness-2-3" role="tabpanel" aria-labelledby="esmtab-02-shapley-ale-and-exactness-2-3-tab">
+
+
+
+<details class="code-fold">
+<summary>Show 2D response surface code</summary>
+
+```r
+pal_hokusai1 <- grDevices::colorRampPalette(
+  c("#224B5E", "#4A7D82", "#94B594", "#EDC775",
+    "#E09351", "#DF7E66", "#B75347", "#6D2F20"),
+  space = "Lab"
+)(100L)
+
+ggplot(resp_2d, aes(x1, x2, fill = pred)) +
+  geom_raster() +
+  geom_contour(
+    aes(z = pred), breaks = 0.5,
+    colour = "white", linewidth = 0.78
+  ) +
+  scale_fill_gradientn(
+    colours = pal_hokusai1, limits = c(0, 1),
+    guide = guide_colorbar(
+      title.position = "top", title.hjust = 0.5,
+      barheight = grid::unit(4.0, "mm"),
+      frame.colour = "#2B3A42", frame.linewidth = 0.4,
+      ticks.colour = "#2B3A42",
+      theme = theme(
+        legend.key.width = grid::unit(1, "null"),
+        legend.margin = margin(0, 0, 0, 0)
+      )
+    )
+  ) +
+  coord_cartesian(expand = FALSE) +
+  labs(
+    x = "Mean annual temperature (deg C)",
+    y = "Annual precipitation (mm)",
+    fill = "Predicted suitability"
+  ) +
+  theme_minimal(base_family = "Palatino Linotype", base_size = 12.2) +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.grid = element_blank(),
+    panel.border = element_rect(
+      fill = NA, colour = "#2B3A42", linewidth = 0.4
+    ),
+    axis.title = element_text(colour = "#12201E", face = "bold"),
+    axis.text = element_text(colour = "#243936"),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_text(hjust = 0.5, face = "bold"),
+    plot.margin = margin(8, 16, 8, 8)
+  )
+```
+
+</details>
+
+![Two-dimensional temperature by precipitation response surface from bivrf_response_curve() with the 0.50 suitability contour.](figures/02-shapley-ale-and-exactness/plot-resp-2d-1.svg){width=100% fig-alt="Two-dimensional temperature by precipitation suitability surface with a white 0.50 contour marking the cool high-rainfall suitability zone in the upper left."}
+
+
+</div>
+</div>
+</div>
+
+## 5. Multi-scenario streaming, budgeted batching, native trainer & archiving
+
+Finally, we verify exact parity between chunked raster projection (`predict_biv_esm_raster()`) and RAM-budgeted matrix batching (`bivrfexact_predict_batch()`), fit an opt-in seeded native probability forest (`bivrf_fit_exact()`), and round-trip the six-pair bundle through `save_biv_bundle()` / `read_biv_bundle()` with zero numerical drift.
+
+
+```r
+scenarios <- c(list(Current = cur), env$scenarios)
+sc_rasts <- lapply(scenarios, function(sr) sr[[vars4]])
+
+raster_out <- predict_biv_esm_raster(
+  bundle = bundle,
+  rasters = sc_rasts,
+  chunk_cells = 15000L,
+  return_stats = TRUE,
+  n_threads = 1L
+)
+
+env_mats <- stats::setNames(lapply(vars4, function(v) {
+  m <- do.call(cbind, lapply(sc_rasts, function(sr) {
+    terra::values(sr[[v]])[land_cells, 1L]
+  }))
+  colnames(m) <- names(sc_rasts)
+  m
+}), vars4)
+
+batch_out <- bivrfexact_predict_batch(
+  bundle = bundle,
+  env_data = env_mats,
+  budget_mb = 256,
+  workers = 1L,
+  n_threads = 1L
+)
+
+r_mat <- terra::values(raster_out$predictions)[land_cells, , drop = FALSE]
+batch_diff <- max(abs(r_mat - batch_out$predictions))
+stopifnot(batch_diff < 1e-12)
+```
+
+Next, we fit an opt-in seeded native probability forest (`bivrf_fit_exact()`) and verify bit-identical bundle archiving (`save_biv_bundle()` / `read_biv_bundle()`):
+
+
+```r
+native_rf <- bivrf_fit_exact(
+  x = pa_df[, c("temp", "prec")],
+  y = pa_df$pr_ab,
+  seed = 42L,
+  mtry = 1L,
+  num_trees = 100L,
+  n_threads = 1L
+)
+native_pred <- predict_biv_rf(
+  native_rf,
+  newdata = land_df[1:10, c("temp", "prec")],
+  positive_class = "1",
+  n_threads = 1L
+)
+
+archive_path <- tempfile(fileext = ".rds")
+save_biv_bundle(
+  bundle = bundle,
+  path = archive_path,
+  compress = "gzip",
+  metadata = list(
+    taxon = "Creta_orophila", region = "Crete", crs = "EPSG:2100"
+  )
+)
+reloaded <- read_biv_bundle(archive_path)
+reload_diff <- max(abs(
+  predict_biv_esm(bundle, land_df, n_threads = 1L) -
+    predict_biv_esm(reloaded, land_df, n_threads = 1L)
+))
+stopifnot(reload_diff == 0)
+```
+
+|Verification check                                                   |Observed result                         |
+|:--------------------------------------------------------------------|:---------------------------------------|
+|RAM budget planner (`batch_out$plan$rf_chunk`)                       |8,983 cells per pass (adaptive lookup)  |
+|IMOS memory allowance (`batch_out$plan$imos_mem_mb`)                 |2.21 MiB (within 256 MiB budget)        |
+|Max `&#124;raster - batch&#124;` difference (5 scenarios)            |0.00e+00                                |
+|Opt-in `bivrf_fit_exact()` class & preview mean                      |bivrf_native (mean of 10 cells = 0.010) |
+|Archived 6-pair bundle size (`save_biv_bundle`)                      |360.0 KB (schema v2)                    |
+|Max `&#124;original - reloaded&#124;` difference (`read_biv_bundle`) |0.00e+00 (bit-identical)                | 
+
+## References
+
+- Aas, K., Jullum, M., & Løland, A. (2021). Explaining individual predictions when features are dependent: More accurate approximations to Shapley values. *Artificial Intelligence*, 298, 103502. https://doi.org/10.1016/j.artint.2021.103502
+- Apley, D. W., & Zhu, J. (2020). Visualizing the effects of predictor variables in black box supervised learning models. *Journal of the Royal Statistical Society Series B: Statistical Methodology*, 82(4), 1059-1086. https://doi.org/10.1111/rssb.12377
+- Chen, H., Janizek, J. D., Lundberg, S., & Lee, S.-I. (2020). True to the model or true to the data? *arXiv preprint*, arXiv:2006.16234. https://doi.org/10.48550/arXiv.2006.16234
+- Elith, J., Ferrier, S., Huettmann, F., & Leathwick, J. (2005). The evaluation strip: A new and robust method for plotting predicted responses from species distribution models. *Ecological Modelling*, 186(3), 280-289. https://doi.org/10.1016/j.ecolmodel.2004.12.007
+- Friedman, J. H. (2001). Greedy function approximation: A gradient boosting machine. *The Annals of Statistics*, 29(5), 1189-1232. https://doi.org/10.1214/aos/1013203451
+- Janzing, D., Minorics, L., & Bloebaum, P. (2020). Feature relevance quantification in explainable AI: A causal problem. *Proceedings of Machine Learning Research*, 108, 2907-2916. https://proceedings.mlr.press/v108/janzing20a.html
+- Lundberg, S. M., & Lee, S.-I. (2017). A unified approach to interpreting model predictions. *Advances in Neural Information Processing Systems*, 30, 4765-4774.
+- Lundberg, S. M., Erion, G., Chen, H., DeGrave, A., Prutkin, J. M., Nair, B., Katz, R., Himmelfarb, J., Bansal, N., & Lee, S.-I. (2020). From local explanations to global understanding with explainable AI for trees. *Nature Machine Intelligence*, 2(1), 56-67. https://doi.org/10.1038/s42256-019-0138-9
+- Shapley, L. S. (1953). A value for n-person games. In H. W. Kuhn & A. W. Tucker (Eds.), *Contributions to the Theory of Games, Volume II* (pp. 307-317). Princeton University Press.

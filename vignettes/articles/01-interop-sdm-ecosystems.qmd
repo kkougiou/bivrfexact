@@ -1,0 +1,721 @@
+---
+title: "1. Interoperability with ranger, randomForest, flexsdm, biomod2, ecospat, and disdat"
+format: html
+---
+
+<!-- Precomputed from _src/01-interop-sdm-ecosystems.qmd.orig via render_articles.R; do not edit by hand. -->
+
+<div class="esm-callout esm-callout-note" data-callout-kind="note">
+<div class="esm-callout-title">Virtual Crete Flora teaching dataset & open <code>disdat</code> benchmark</div>
+
+Sections 1 to 3 use the **virtual (simulated)** Crete Virtual Flora (`Creta_orophila` and 1 km climate grids; not real Cretan endemic plants) draped over 250 m Crete topography (`EPSG:2100`, Greek Grid). Section 4 adds a numerical comparison on real bird survey records from the Australian Wet Tropics supplied by the open CRAN package `disdat` (`GPL >= 3`; Elith et al., 2020).
+
+**Crete elevation data**
+
+produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved.
+
+The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90.
+
+GPL-3 covers the package code. The Copernicus licence governs the elevation data and their derivatives. If you grant others the right to distribute the original or modified data or communicate them to the public, you must bind them to Article 6(a)–(d), including the applicable source and liability notices and the prohibition on implying official endorsement.
+
+</div>
+
+Many ecologists already maintain working Ensembles of Small Models (ESMs) or bivariate Random Forest scripts built with `ranger`, `randomForest`, `flexsdm`, `biomod2`, or `ecospat`. You do not need to rewrite your fitting workflow to obtain fast, exact multi-scenario projections. Because `flexsdm::fit_raf()`, `biomod2::BIOMOD_Modeling(models = "RF")`, and `ecospat::ecospat.ESM.Modeling(models = "RF")` store standard `randomForest` objects internally, `bivrfexact` compiles fitted two-variable models from every one of these five tools into one unified C++17 representation.
+
+## 1. Load Crete predictors and define shared calibration data (`occs`)
+
+We first load Crete's 1 km environmental grids, 250 m relief, and the 52 virtual occurrence records of *Creta_orophila* into `occs` via `esmverse::crete_load_env(include_relief = TRUE)`.
+
+
+```r
+library(bivrfexact)
+library(esmverse)
+library(fastrelief)
+library(terra)
+library(sf)
+
+env <- crete_load_env(include_relief = TRUE)
+cur <- env$current
+data("crete_occurrences", package = "esmverse")
+data("crete_boundary", package = "esmverse")
+
+occs <- subset(crete_occurrences, species == "Creta_orophila")
+vars3 <- c("temp", "prec", "aridity")
+```
+
+Next, we pair `occs` with 150 random background cells across Crete's 8,983 land cells to build the shared 202-row calibration table (`pa_df`) and the full-island prediction grid (`land_env`).
+
+
+```r
+land_cells <- which(!is.na(terra::values(cur[[1L]])[, 1L]))
+land_env <- as.data.frame(
+  terra::values(cur)[land_cells, vars3, drop = FALSE]
+)
+
+set.seed(42)
+occ_cells <- terra::cellFromXY(
+  cur[[1L]], as.matrix(occs[, c("x", "y")])
+)
+bg_cells <- sample(setdiff(land_cells, occ_cells), 150L)
+pa_cells <- c(occ_cells, bg_cells)
+pa_xy <- terra::xyFromCell(cur[[1L]], pa_cells)
+
+pa_df <- cbind(
+  data.frame(
+    pr_ab = c(rep(1L, length(occ_cells)), rep(0L, length(bg_cells))),
+    x = pa_xy[, 1L],
+    y = pa_xy[, 2L]
+  ),
+  as.data.frame(terra::values(cur)[pa_cells, vars3, drop = FALSE])
+)
+pa_df <- pa_df[stats::complete.cases(pa_df), ]
+pa_df$pr_ab_fac <- factor(pa_df$pr_ab, levels = c("0", "1"))
+pa_df$part <- rep(1:4, length.out = nrow(pa_df))
+```
+
+Finally, we stack current climate with four future GCM-SSP climate scenarios into `sc_mats` (`44,915` cell-scenario queries) for a five-scenario prediction example across all five packages.
+
+
+```r
+scenarios <- c(list(Current = cur), env$scenarios)
+sc_dfs <- lapply(scenarios, function(sr) {
+  as.data.frame(terra::values(sr)[land_cells, vars3, drop = FALSE])
+})
+sc_mats <- stats::setNames(lapply(vars3, function(v) {
+  m <- do.call(cbind, lapply(sc_dfs, `[[`, v))
+  colnames(m) <- names(sc_dfs)
+  m
+}), vars3)
+```
+
+|Object / Table |Type & size                                         |Description                                                      |
+|:--------------|:---------------------------------------------------|:----------------------------------------------------------------|
+|`occs`         |data.frame (52 presence records)                    |Virtual mountain-species coordinates (x, y) in EPSG:2100.        |
+|`pa_df`        |data.frame (202 rows: 52 presences, 150 background) |Shared training table supplied identically to all five packages. |
+|`land_env`     |data.frame (8,983 cells x 3 predictors)             |Complete 1 km Crete land grid used for exact parity checks.      |
+|`sc_mats`      |named list (3 matrices, each 8,983 x 5 scenarios)   |Current plus four future GCM-SSP climate grids (44,915 queries). | 
+
+Below is the live 250 m SwissTopo/Imhof Crete backdrop (`overlay_alpha = 0`) showing the `occs` presence records across Lefka Ori, Mt. Psiloritis, and Mt. Dikti:
+
+
+<details class="code-fold">
+<summary>Show Crete occurrence backdrop map code</summary>
+
+```r
+library(ggplot2)
+
+rel_crete <- biodiv_relief(
+  env$relief,
+  relief_style = "hypso_swiss",
+  sea_style = "coastal",
+  z_factor = 3.2,
+  shade_k = c(0.24, 0.92),
+  local_relief_radius_m = 3000,
+  n_threads = 1L
+)
+e_crete <- as.vector(terra::ext(env$relief))
+
+bg_df <- pa_df[pa_df$pr_ab == 0L, c("x", "y")]
+mp_base <- biodiv_map_continuous(
+  cur[["temp"]],
+  relief = rel_crete,
+  boundary = crete_boundary,
+  overlay_alpha = 0,
+  legend_title = NULL,
+  frame_locked_colorbar = FALSE,
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 1L
+)
+
+mp_base$plot +
+  guides(colour = "none") +
+  geom_point(
+    data = bg_df, aes(x = x, y = y, fill = "Background (n = 150)"),
+    shape = 21, colour = "#12201E", size = 2.2,
+    stroke = 0.55, alpha = 0.90
+  ) +
+  geom_point(
+    data = occs, aes(x = x, y = y),
+    shape = 21, fill = "#12201E", colour = "#12201E",
+    size = 3.7, stroke = 0.25, show.legend = FALSE
+  ) +
+  geom_point(
+    data = occs, aes(x = x, y = y, fill = "Virtual presences (n = 52)"),
+    shape = 21, colour = "white", size = 2.9, stroke = 0.50
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Background (n = 150)" = "#F4F1EA",
+      "Virtual presences (n = 52)" = "#9C1C30"
+    ),
+    name = NULL
+  ) +
+  coord_sf(
+    xlim = c(e_crete[1], e_crete[2]),
+    ylim = c(e_crete[3], e_crete[4]),
+    crs = st_crs(crete_boundary), expand = FALSE
+  ) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(family = "Palatino Linotype", size = 9.8)
+  )
+```
+
+</details>
+
+![Virtual Creta_orophila calibration presences (occs, 52 records) and 150 random background points plotted over untouched 250 m SwissTopo/Imhof Crete relief.](figures/01-interop-sdm-ecosystems/map-crete-occs-1.png){width=100% fig-alt="Shaded-relief topographic map of Crete showing 52 crimson virtual Creta_orophila presence points clustered across Lefka Ori, Mt. Psiloritis, and Mt. Dikti alongside 150 pale-ivory dark-outlined background points distributed island-wide."}
+
+## 2. Fit, compile, and verify parity across five SDM ecosystems
+
+Switch through the tabs below to inspect the exact drop-in compilation idiom for each package. Every tab verifies `max |native - bivrfexact| < 1e-12` across all 8,983 Crete land cells.
+
+<div class="esm-tabs">
+<ul class="nav nav-tabs" role="tablist">
+  <li class="nav-item" role="presentation"><button class="nav-link active" id="esmtab-01-interop-sdm-ecosystems-1-1-tab" data-bs-toggle="tab" data-bs-target="#esmtab-01-interop-sdm-ecosystems-1-1" type="button" role="tab" aria-controls="esmtab-01-interop-sdm-ecosystems-1-1" aria-selected="true"><code>ranger</code></button></li>
+  <li class="nav-item" role="presentation"><button class="nav-link" id="esmtab-01-interop-sdm-ecosystems-1-2-tab" data-bs-toggle="tab" data-bs-target="#esmtab-01-interop-sdm-ecosystems-1-2" type="button" role="tab" aria-controls="esmtab-01-interop-sdm-ecosystems-1-2" aria-selected="false"><code>randomForest</code></button></li>
+  <li class="nav-item" role="presentation"><button class="nav-link" id="esmtab-01-interop-sdm-ecosystems-1-3-tab" data-bs-toggle="tab" data-bs-target="#esmtab-01-interop-sdm-ecosystems-1-3" type="button" role="tab" aria-controls="esmtab-01-interop-sdm-ecosystems-1-3" aria-selected="false"><code>flexsdm</code></button></li>
+  <li class="nav-item" role="presentation"><button class="nav-link" id="esmtab-01-interop-sdm-ecosystems-1-4-tab" data-bs-toggle="tab" data-bs-target="#esmtab-01-interop-sdm-ecosystems-1-4" type="button" role="tab" aria-controls="esmtab-01-interop-sdm-ecosystems-1-4" aria-selected="false"><code>biomod2</code></button></li>
+  <li class="nav-item" role="presentation"><button class="nav-link" id="esmtab-01-interop-sdm-ecosystems-1-5-tab" data-bs-toggle="tab" data-bs-target="#esmtab-01-interop-sdm-ecosystems-1-5" type="button" role="tab" aria-controls="esmtab-01-interop-sdm-ecosystems-1-5" aria-selected="false"><code>ecospat</code> (3-pair ESM)</button></li>
+</ul>
+<div class="tab-content">
+<div class="tab-pane fade show active" id="esmtab-01-interop-sdm-ecosystems-1-1" role="tabpanel" aria-labelledby="esmtab-01-interop-sdm-ecosystems-1-1-tab">
+
+
+`compile_biv_rf()` compiles a `ranger` probability forest directly (Wright & Ziegler, 2017). Always set `probability = TRUE` so leaf probabilities are stored for suitability mapping.
+
+
+```r
+library(ranger)
+
+fit_ranger <- ranger(
+  pr_ab_fac ~ temp + prec,
+  data = pa_df,
+  probability = TRUE,
+  num.trees = 200,
+  num.threads = 1,
+  seed = 101
+)
+comp_ranger <- compile_biv_rf(fit_ranger)
+
+pred_ranger_nat <- predict(
+  fit_ranger, data = land_env, num.threads = 1
+)$predictions[, "1"]
+pred_ranger_ex <- predict_biv_rf(
+  comp_ranger, newdata = land_env,
+  positive_class = "1", n_threads = 1L
+)
+diff_ranger <- max(abs(pred_ranger_nat - pred_ranger_ex))
+stopifnot(diff_ranger < 1e-12)
+```
+
+|Slot / Call           |Value                  |Description                                             |
+|:---------------------|:----------------------|:-------------------------------------------------------|
+|`comp_ranger$backend` |ranger                 |Upstream fitting package extracted into C++17 arrays.   |
+|`comp_ranger$task`    |probability            |Probability estimation preserved identically on lookup. |
+|`comp_ranger$ntree`   |200                    |Full tree count kept with zero pruning.                 |
+|`comp_ranger$n_nodes` |4,096                  |Total internal split and terminal nodes stored.         |
+|`diff_ranger`         |5.55e-16 (8,983 cells) |Floating-point machine-precision match against ranger.  | 
+
+
+</div>
+<div class="tab-pane fade" id="esmtab-01-interop-sdm-ecosystems-1-2" role="tabpanel" aria-labelledby="esmtab-01-interop-sdm-ecosystems-1-2-tab">
+
+
+`compile_biv_rf()` accepts classic `randomForest` objects directly (Liaw & Wiener, 2002). Classification vote proportions (`type = "prob"`) match `predict_biv_rf(..., positive_class = "1")` bit-for-bit.
+
+
+```r
+library(randomForest)
+
+set.seed(102)
+fit_rf <- randomForest(
+  pr_ab_fac ~ temp + prec, data = pa_df, ntree = 200
+)
+comp_rf <- compile_biv_rf(fit_rf)
+
+pred_rf_nat <- predict(
+  fit_rf, newdata = land_env, type = "prob"
+)[, "1"]
+pred_rf_ex <- predict_biv_rf(
+  comp_rf, newdata = land_env,
+  positive_class = "1", n_threads = 1L
+)
+diff_rf <- max(abs(pred_rf_nat - pred_rf_ex))
+stopifnot(diff_rf < 1e-12)
+```
+
+|  temp|   prec| randomForest_prob| bivrfexact_prob|abs_diff |
+|-----:|------:|-----------------:|---------------:|:--------|
+| 18.05| 1021.7|             0.005|           0.005|0.00e+00 |
+| 17.64| 1030.6|             0.000|           0.000|0.00e+00 |
+| 18.21| 1010.3|             0.005|           0.005|0.00e+00 |
+| 17.42| 1042.1|             0.010|           0.010|0.00e+00 |
+| 16.53| 1065.0|             0.000|           0.000|0.00e+00 | 
+
+
+</div>
+<div class="tab-pane fade" id="esmtab-01-interop-sdm-ecosystems-1-3" role="tabpanel" aria-labelledby="esmtab-01-interop-sdm-ecosystems-1-3-tab">
+
+
+In `flexsdm` (Velazco et al., 2022), `fit_raf()` stores the fitted `randomForest` object inside `fit_flex$model`. Pass `fit_flex$model` straight to `compile_biv_rf()`.
+
+
+```r
+library(flexsdm)
+
+set.seed(103)
+invisible(utils::capture.output(
+  fit_flex <- flexsdm::fit_raf(
+    data = pa_df,
+    response = "pr_ab",
+    predictors = c("temp", "prec"),
+    partition = "part",
+    thr = "max_sens_spec"
+  )
+))
+comp_flex <- compile_biv_rf(fit_flex$model)
+
+pred_flex_nat <- predict(
+  fit_flex$model, newdata = land_env, type = "prob"
+)[, "1"]
+pred_flex_ex <- predict_biv_rf(
+  comp_flex, newdata = land_env,
+  positive_class = "1", n_threads = 1L
+)
+diff_flex <- max(abs(pred_flex_nat - pred_flex_ex))
+stopifnot(diff_flex < 1e-12)
+```
+
+|  temp|   prec| flexsdm_prob| bivrfexact_prob|abs_diff |
+|-----:|------:|------------:|---------------:|:--------|
+| 18.05| 1021.7|        0.002|           0.002|0.00e+00 |
+| 17.64| 1030.6|        0.000|           0.000|0.00e+00 |
+| 18.21| 1010.3|        0.008|           0.008|0.00e+00 |
+| 17.42| 1042.1|        0.010|           0.010|0.00e+00 |
+| 16.53| 1065.0|        0.002|           0.002|0.00e+00 | 
+
+
+</div>
+<div class="tab-pane fade" id="esmtab-01-interop-sdm-ecosystems-1-4" role="tabpanel" aria-labelledby="esmtab-01-interop-sdm-ecosystems-1-4-tab">
+
+
+In `biomod2` (Thuiller et al., 2009), `BIOMOD_Modeling(models = "RF")` archives fitted wrappers to disk. Load the full-run wrapper (`allRun_RF`) with `BIOMOD_LoadModels()` and compile `bm_wrapper@model`.
+
+
+```r
+library(biomod2)
+
+old_wd <- getwd()
+bm_dir <- tempfile("biomod_demo_")
+dir.create(bm_dir)
+setwd(bm_dir)
+
+invisible(utils::capture.output({
+  bm_data <- biomod2::BIOMOD_FormatingData(
+    resp.var = pa_df$pr_ab,
+    expl.var = pa_df[, c("temp", "prec")],
+    resp.xy = pa_df[, c("x", "y")],
+    resp.name = "Creta.orophila"
+  )
+  bm_mod <- biomod2::BIOMOD_Modeling(
+    bm.format = bm_data,
+    modeling.id = "biv_demo",
+    models = "RF",
+    CV.strategy = "random",
+    CV.nb.rep = 1,
+    CV.perc = 0.8,
+    CV.do.full.models = TRUE,
+    metric.eval = c("ROC"),
+    nb.cpu = 1,
+    seed.val = 104
+  )
+  bm_full <- grep(
+    "allRun_RF$", biomod2::get_built_models(bm_mod), value = TRUE
+  )[1L]
+  bm_loaded <- biomod2::BIOMOD_LoadModels(bm_mod, full.name = bm_full)
+  bm_wrapper <- get(bm_loaded[1L])
+}))
+setwd(old_wd)
+
+comp_biomod <- compile_biv_rf(bm_wrapper@model)
+pred_bm_nat <- predict(
+  bm_wrapper@model, newdata = land_env, type = "prob"
+)[, "1"]
+pred_bm_ex <- predict_biv_rf(
+  comp_biomod, newdata = land_env,
+  positive_class = "1", n_threads = 1L
+)
+diff_biomod <- max(abs(pred_bm_nat - pred_bm_ex))
+stopifnot(diff_biomod < 1e-12)
+```
+
+|  temp|   prec| biomod2_prob| bivrfexact_prob|abs_diff |
+|-----:|------:|------------:|---------------:|:--------|
+| 18.05| 1021.7|        0.008|           0.008|0.00e+00 |
+| 17.64| 1030.6|        0.000|           0.000|0.00e+00 |
+| 18.21| 1010.3|        0.004|           0.004|0.00e+00 |
+| 17.42| 1042.1|        0.002|           0.002|0.00e+00 |
+| 16.53| 1065.0|        0.002|           0.002|0.00e+00 | 
+
+
+</div>
+<div class="tab-pane fade" id="esmtab-01-interop-sdm-ecosystems-1-5" role="tabpanel" aria-labelledby="esmtab-01-interop-sdm-ecosystems-1-5-tab">
+
+
+In `ecospat` (Di Cola et al., 2017; Breiner et al., 2015), `as_biv_esm_bundle_biomod()` imports every positively weighted RF pair model and its evaluation weights straight from the `ecospat.ESM.Modeling()` archive in one call.
+
+
+```r
+library(ecospat)
+
+eco_dir <- tempfile("ecospat_demo_")
+dir.create(eco_dir)
+setwd(eco_dir)
+
+invisible(utils::capture.output({
+  bm_esm <- biomod2::BIOMOD_FormatingData(
+    resp.var = pa_df$pr_ab,
+    expl.var = pa_df[, vars3],
+    resp.xy = pa_df[, c("x", "y")],
+    resp.name = "Creta.orophila"
+  )
+  eco_mod <- ecospat::ecospat.ESM.Modeling(
+    data = bm_esm,
+    models = "RF",
+    Prevalence = 0.5,
+    weighting.score = c("AUC"),
+    which.biva = 1:3,
+    NbRunEval = 2,
+    DataSplit = 75,
+    parallel = FALSE
+  )
+  eco_eval <- ecospat::ecospat.ESM.EnsembleModeling(
+    ESM.modeling.output = eco_mod,
+    weighting.score = c("AUC"),
+    threshold = 0.5
+  )
+}))
+setwd(old_wd)
+
+bm_root <- file.path(
+  eco_dir, paste0("ESM.BIOMOD.output_", bm_esm@sp.name)
+)
+eco_bundle <- as_biv_esm_bundle_biomod(
+  models_obj = eco_mod,
+  eval_obj = eco_eval,
+  biomod_root = bm_root,
+  positive_class = "1"
+)
+```
+
+Verify exact ensemble parity against the raw `randomForest` pair models stored in `bm_root`:
+
+
+```r
+eco_files <- list.files(
+  bm_root, pattern = "allRun_RF$", recursive = TRUE, full.names = TRUE
+)
+pair_ord <- vapply(
+  eco_mod$mymodels, function(rec) rec@sp.name, character(1)
+)
+eco_raw <- lapply(pair_ord, function(pnm) {
+  norm_f <- normalizePath(eco_files, winslash = "/")
+  f <- eco_files[grepl(paste0("/", pnm, "/"), norm_f)][1L]
+  e <- new.env(parent = emptyenv())
+  nm <- load(f, envir = e)
+  e[[nm]]@model
+})
+eco_wts <- as.numeric(eco_eval$weights[paste0("RF.", pair_ord)])
+eco_nat_m <- vapply(eco_raw, function(m) {
+  predict(m, newdata = land_env, type = "prob")[, "1"]
+}, numeric(nrow(land_env)))
+pred_eco_nat <- as.numeric(eco_nat_m %*% eco_wts) / sum(eco_wts)
+pred_eco_ex <- predict_biv_esm(eco_bundle, land_env, n_threads = 1L)
+diff_ecospat <- max(abs(pred_eco_nat - pred_eco_ex))
+stopifnot(diff_ecospat < 1e-12)
+```
+
+|Slot / Call          |Type & size                          |Description                                                   |
+|:--------------------|:------------------------------------|:-------------------------------------------------------------|
+|`eco_bundle$models`  |list (3 compiled randomForest pairs) |Three bivariate pairs imported from ecospat's BIOMOD archive. |
+|`eco_bundle$weights` |0.968, 0.970, 0.964                  |AUC weights carried directly from `eco_eval$weights`.         |
+|`eco_bundle$vars`    |temp, prec, aridity                  |Union of predictor columns checked before projection.         |
+|`diff_ecospat`       |3.33e-16 (8,983 cells)               |Exact ensemble parity against raw randomForest files on disk. | 
+
+
+</div>
+</div>
+</div>
+
+## 3. Five-scenario parity, timing, and Crete projections
+
+We time one prediction over five scenarios (44,915 cell–scenario queries) per route. Fitting, archive extraction and compilation precede timing. The reference route calls the fitted models once per scenario, whereas the compiled route processes a batch on one thread. The `flexsdm`, `biomod2` and `ecospat` rows cover the extracted `randomForest` sub-models, including aggregation for `ecospat`. They exclude the cost of the full workflows.
+
+All five compiled readings in the original run were `0 ms`, below the resolution of the elapsed timer. The table flags any such reading in this run. An unresolved interval gives no finite speedup estimate. Refitting the `ecospat` models can change the AUC weights and the resulting map.
+
+
+```r
+time_ms <- function(expr) {
+  1000 * unname(system.time(force(expr))[["elapsed"]])
+}
+score_rf5 <- function(m) {
+  lapply(sc_dfs, function(d) predict(m, newdata = d, type = "prob")[, "1"])
+}
+score_ex5 <- function(comp) {
+  predict_biv_rf(
+    comp, x1 = sc_mats$temp, x2 = sc_mats$prec,
+    positive_class = "1", n_threads = 1L
+  )
+}
+
+t_nat_rng <- time_ms(lapply(sc_dfs, function(d) {
+  predict(fit_ranger, data = d, num.threads = 1)$predictions[, "1"]
+}))
+t_ex_rng <- time_ms(score_ex5(comp_ranger))
+t_nat_rf  <- time_ms(score_rf5(fit_rf))
+t_ex_rf   <- time_ms(score_ex5(comp_rf))
+t_nat_fl  <- time_ms(score_rf5(fit_flex$model))
+t_ex_fl   <- time_ms(score_ex5(comp_flex))
+t_nat_bm  <- time_ms(score_rf5(bm_wrapper@model))
+t_ex_bm   <- time_ms(score_ex5(comp_biomod))
+t_nat_eco <- time_ms(lapply(sc_dfs, function(d) {
+  m_mat <- vapply(eco_raw, function(m) {
+    predict(m, newdata = d, type = "prob")[, "1"]
+  }, numeric(nrow(d)))
+  as.numeric(m_mat %*% eco_wts) / sum(eco_wts)
+}))
+t_ex_eco <- time_ms(predict_biv_esm(eco_bundle, sc_mats, n_threads = 1L))
+```
+
+Then we project the imported `ecospat` RF ESM directly onto Crete `SpatRaster` grids via `predict_biv_esm_raster()`:
+
+
+```r
+crete_proj <- predict_biv_esm_raster(
+  bundle = eco_bundle,
+  rasters = list(
+    Current = scenarios$Current[[vars3]],
+    gcm2_ssp585 = scenarios$gcm2_ssp585[[vars3]]
+  ),
+  n_threads = 1L
+)
+```
+
+|Upstream tool          |Compiled from                |Max absolute difference (8,983 cells) |Reference (ms) |bivrfexact (ms)        |
+|:----------------------|:----------------------------|:-------------------------------------|:--------------|:----------------------|
+|`ranger`               |`fit_ranger`                 |5.55e-16                              |1270.0         |Below timer resolution |
+|`randomForest`         |`fit_rf`                     |0.00e+00                              |100.0          |10.0                   |
+|`flexsdm::fit_raf()`   |`fit_flex$model`             |0.00e+00                              |200.0          |Below timer resolution |
+|`biomod2`              |`bm_wrapper@model`           |0.00e+00                              |200.0          |Below timer resolution |
+|`ecospat` (3-pair ESM) |`as_biv_esm_bundle_biomod()` |3.33e-16                              |590.0          |Below timer resolution | 
+
+
+<details class="code-fold">
+<summary>Show vertical Crete suitability map code</summary>
+
+```r
+library(patchwork)
+
+pal_hokusai1 <- grDevices::colorRampPalette(
+  c("#224B5E", "#4A7D82", "#94B594", "#EDC775",
+    "#E09351", "#DF7E66", "#B75347", "#6D2F20"),
+  space = "Lab"
+)(100L)
+
+p_cur <- biodiv_map_continuous(
+  crete_proj[["Current"]],
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = pal_hokusai1,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.25),
+  overlay_alpha = 0.66,
+  legend_title = "Current suitability (ecospat RF ESM)",
+  scalebar = TRUE,
+  north_arrow = TRUE,
+  font_family = "Palatino Linotype",
+  n_threads = 1L
+)$plot +
+  geom_point(
+    data = occs, aes(x = x, y = y),
+    shape = 21, fill = "#FFFFFF", colour = "#12201E",
+    size = 2.0, stroke = 0.45
+  ) +
+  annotate(
+    "label", x = 714000, y = 3951500, label = "(a) Current climate",
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_fut <- biodiv_map_continuous(
+  crete_proj[["gcm2_ssp585"]],
+  relief = rel_crete,
+  boundary = crete_boundary,
+  palette = pal_hokusai1,
+  limits = c(0, 1),
+  breaks = seq(0, 1, by = 0.25),
+  overlay_alpha = 0.66,
+  legend_title = "Future suitability (GCM2 SSP5-8.5)",
+  scalebar = FALSE,
+  north_arrow = FALSE,
+  font_family = "Palatino Linotype",
+  n_threads = 1L
+)$plot +
+  annotate(
+    "label", x = 714000, y = 3951500, label = "(b) Future gcm2_ssp585",
+    hjust = 1, vjust = 1, family = "Palatino Linotype",
+    fontface = "bold", size = 3.3,
+    fill = scales::alpha("white", 0.92),
+    colour = "#12201E", linewidth = 0.3
+  )
+
+p_cur / p_fut
+```
+
+</details>
+
+![Projected habitat suitability of virtual Creta_orophila from the imported ecospat RF ESM over 250 m SwissTopo/Imhof Crete relief: (a) Current climate with calibration presences and (b) future gcm2_ssp585 climate.](figures/01-interop-sdm-ecosystems/map-crete-suitability-1.png){width=100% fig-alt="Two vertically stacked suitability maps of Crete from the imported ecospat bivariate Random Forest ESM: panel (a) shows high current suitability concentrated on Lefka Ori, Mt. Psiloritis, and Mt. Dikti aligning with calibration presences, and panel (b) shows sharp habitat contraction to the highest western summits under gcm2_ssp585."}
+
+In panel `(a)`, high suitability for virtual *Creta_orophila* tracks the three main mountain massifs (Lefka Ori, Mt. Psiloritis, and Mt. Dikti), closely matching `occs`. In panel `(b)`, warming and drying under `gcm2_ssp585` contract suitable habitat tightly onto the highest summits.
+
+## 4. Empirical survey verification with `disdat` (Australian Wet Tropics)
+
+Before trusting a compiled prediction engine in a publication, verify floating-point agreement on real presence-absence field surveys. Here we test `bivrfexact` on real bird survey records (`awt01`) from the Australian Wet Tropics provided by the open CRAN benchmark package `disdat` (`GPL >= 3`; Elith et al., 2020; random forest SDM evaluation in Valavi et al., 2021). We fit a bivariate `ranger` probability forest on mean annual temperature (`bc01`) and annual precipitation (`bc12`), check machine-precision agreement across the first 50 survey sites, and project across all 10,000 Wet Tropics background points.
+
+
+```r
+awt_pa <- disdat::disPa("AWT", "bird")
+awt_env <- disdat::disEnv("AWT", "bird")
+awt_vars <- c("bc01", "bc12")
+
+awt_df <- merge(
+  awt_pa[c("siteid", "awt01")],
+  awt_env[c("siteid", awt_vars)],
+  by = "siteid"
+)
+awt_df <- awt_df[stats::complete.cases(awt_df), ]
+awt_df$presence <- factor(awt_df$awt01, levels = c("0", "1"))
+
+awt_rf <- ranger(
+  presence ~ bc01 + bc12,
+  data = awt_df,
+  probability = TRUE,
+  num.trees = 120,
+  num.threads = 1,
+  seed = 34
+)
+awt_comp <- compile_biv_rf(awt_rf)
+
+awt_query <- head(awt_df[awt_vars], 50L)
+awt_exact <- predict_biv_rf(
+  awt_comp, newdata = awt_query,
+  positive_class = "1", n_threads = 1L
+)
+awt_ref <- predict(
+  awt_rf, data = awt_query, num.threads = 1
+)$predictions[, "1"]
+awt_diff <- max(abs(as.numeric(awt_exact) - as.numeric(awt_ref)))
+stopifnot(awt_diff < 1e-12)
+
+awt_bg <- disdat::disBg("AWT")
+awt_bg$prob <- as.numeric(predict_biv_rf(
+  awt_comp, newdata = awt_bg[awt_vars],
+  positive_class = "1", n_threads = 1L
+))
+```
+
+|Metric / Quantity                                    |Value                             |
+|:----------------------------------------------------|:---------------------------------|
+|Complete Wet Tropics survey sites (`awt01`)          |340                               |
+|Detected presences / Non-detections                  |92 / 248                          |
+|Evaluated parity subset (`awt_query`)                |50 survey sites                   |
+|Maximum `&#124;bivrfexact - ranger&#124;` difference |0.00e+00                          |
+|Projected background locations (`disBg('AWT')`)      |10,000 points (mean prob = 0.484) | 
+
+
+<details class="code-fold">
+<summary>Show Australian Wet Tropics disdat map code</summary>
+
+```r
+awt_border <- disdat::disBorder("AWT")
+awt_sites <- awt_pa[order(awt_pa$awt01), c("x", "y", "awt01")]
+awt_sites$record <- factor(
+  ifelse(awt_sites$awt01 == 1, "Detected", "Not detected"),
+  levels = c("Detected", "Not detected")
+)
+
+ggplot() +
+  geom_sf(
+    data = awt_border, fill = "#F6F5F0",
+    colour = "#5A6B78", linewidth = 0.28
+  ) +
+  stat_summary_2d(
+    data = awt_bg, aes(x, y, z = prob),
+    fun = mean, binwidth = c(7000, 7000)
+  ) +
+  geom_sf(
+    data = awt_border, fill = NA,
+    colour = "#2B3A42", linewidth = 0.35
+  ) +
+  geom_point(
+    data = awt_sites, aes(x, y, shape = record),
+    size = 1.9, colour = "#12201E", stroke = 0.65
+  ) +
+  scale_fill_gradientn(
+    colours = pal_hokusai1, limits = c(0, 1),
+    guide = guide_colorbar(
+      title.position = "top", title.hjust = 0.5,
+      barheight = grid::unit(4.0, "mm"),
+      frame.colour = "#2B3A42", frame.linewidth = 0.4,
+      ticks.colour = "#2B3A42",
+      theme = theme(
+        legend.key.width = grid::unit(1, "null"),
+        legend.margin = ggplot2::margin(0, 0, 0, 0)
+      )
+    )
+  ) +
+  scale_shape_manual(
+    values = c(Detected = 16, `Not detected` = 1), name = "Survey"
+  ) +
+  coord_sf(datum = NA) +
+  labs(fill = "Predicted presence probability (7 km mean)") +
+  theme_void(base_family = "Palatino Linotype", base_size = 12.2) +
+  theme(
+    plot.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.background = element_rect(fill = "#FFFFFF", colour = NA),
+    panel.border = element_rect(
+      fill = NA, colour = "#3A4A5A", linewidth = 0.35
+    ),
+    legend.position = "bottom",
+    legend.justification = "center",
+    legend.title = element_text(hjust = 0.5, face = "bold"),
+    plot.margin = ggplot2::margin(8, 12, 10, 12)
+  ) +
+  guides(
+    shape = guide_legend(
+      position = "top",
+      override.aes = list(size = 2.4)
+    )
+  )
+```
+
+</details>
+
+![Compiled bivariate Random Forest probability for Australian Wet Tropics bird awt01 across 10,000 disdat background points (mean per 7 km cell) with surveyed detections and non-detections (Elith et al., 2020).](figures/01-interop-sdm-ecosystems/map-disdat-awt-1.svg){width=100% fig-alt="Map of the Australian Wet Tropics showing 7 km mean predicted presence probability for disdat bird species awt01 from compiled ranger output, with filled detection circles concentrated along the warm high-probability upland corridor and hollow non-detection circles across peripheral lowlands."}
+
+The filled points locate survey detections on the projected surface. The numerical comparison above tests agreement with `ranger` on the first 50 survey rows. The overlay alone cannot establish computational equality.
+
+## References
+
+- Breiner, F. T., Guisan, A., Bergamini, A., & Nobis, M. P. (2015). Overcoming limitations of modelling rare species by using ensembles of small models. *Methods in Ecology and Evolution*, 6(10), 1210-1218. https://doi.org/10.1111/2041-210X.12403
+- Di Cola, V., Broennimann, O., Petitpierre, B., Breiner, F. T., D'Amen, M., Randin, C., Engler, R., Pottier, J., Pio, D., Dubuis, A., Pellissier, L., Mateo, R. G., Hordijk, W., Salamin, N., & Guisan, A. (2017). ecospat: an R package to support spatial analyses and modeling of species niches and distributions. *Ecography*, 40(6), 774-787. https://doi.org/10.1111/ecog.02671
+- Elith, J., Graham, C., Valavi, R., Abegg, M., Bruce, C., Ferrier, S., Ford, A., Guisan, A., Hijmans, R. J., Huettmann, F., Lohmann, L., Loiselle, B., Moritz, C., Overton, J., Peterson, A. T., Phillips, S., Richardson, K., Williams, S., Wiser, S. K., Wohlgemuth, T., & Zimmermann, N. E. (2020). Presence-only and Presence-absence Data for Comparing Species Distribution Modeling Methods. *Biodiversity Informatics*, 15(2), 69-80. https://doi.org/10.17161/bi.v15i2.13384
+- Liaw, A., & Wiener, M. (2002). Classification and regression by randomForest. *R News*, 2(3), 18-22. https://cran.r-project.org/doc/Rnews/Rnews_2002-3.pdf
+- Thuiller, W., Lafourcade, B., Engler, R., & Araújo, M. B. (2009). BIOMOD - a platform for ensemble forecasting of species distributions. *Ecography*, 32(3), 369-373. https://doi.org/10.1111/j.1600-0587.2008.05742.x
+- Valavi, R., Elith, J., Lahoz-Monfort, J. J., & Guillera-Arroita, G. (2021). Modelling species presence-only data with random forests. *Ecography*, 44(12), 1731-1742. https://doi.org/10.1111/ecog.05615
+- Velazco, S. J. E., Rose, M. B., de Andrade, A. F. A., Minoli, I., & Franklin, J. (2022). flexsdm: An R package for supporting a comprehensive and flexible species distribution modelling workflow. *Methods in Ecology and Evolution*, 13(8), 1661-1669. https://doi.org/10.1111/2041-210X.13874
+- Wright, M. N., & Ziegler, A. (2017). ranger: A fast implementation of random forests for high dimensional data in C++ and R. *Journal of Statistical Software*, 77(1), 1-17. https://doi.org/10.18637/jss.v077.i01
